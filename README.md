@@ -65,7 +65,7 @@ failing safely.
 | X-Ray Transaction Search (span ingestion and trace indexing rate), which also turns on Application Signals discovery | `awscc_xray_transaction_search_config`, preceded by `aws_cloudwatch_log_resource_policy` | `cloudwatch.application_signals.ingest_otel_spans` / `trace_indexing_rate`; advanced settings in `cloudwatch.transaction_search` |
 | X-Ray trace encryption, groups, sampling | `aws_xray_encryption_config`, `aws_xray_group`, `aws_xray_sampling_rule` | `cloudwatch.xray` |
 | Account telemetry inventory and tag enrichment | `aws_observabilityadmin_telemetry_evaluation`, `aws_observabilityadmin_telemetry_enrichment` | `cloudwatch.telemetry` |
-| CloudWatch Logs account policies | `aws_cloudwatch_log_account_policy` | `cloudwatch.log_account_policies` |
+| CloudWatch Logs account policies (data protection, subscription filter, field index, metric extraction, transformer) | `aws_cloudwatch_log_account_policy` | `cloudwatch.log_account_policies` |
 | CloudWatch Logs log groups | `aws_cloudwatch_log_group` | `cloudwatch.log_groups` |
 | KMS encryption for log groups, X-Ray traces, and `aws/spans` | `aws_kms_key`, `aws_kms_alias`, attachable `aws_iam_policy` | `cloudwatch.encryption` |
 
@@ -220,6 +220,32 @@ reporting `INFREQUENT_ACCESS` log groups as `ESSENTIALS` in December 2026
 The `DELIVERY` class is only for Lambda logs delivered to Amazon S3 or Amazon
 Data Firehose and keeps events for a fixed, short period.
 
+**CloudWatch Logs account policies**
+
+`cloudwatch.log_account_policies` is keyed by policy name, which cannot start
+with `aws/`. Each entry sets exactly one typed block, and the module renders the
+[PutAccountPolicy](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutAccountPolicy.html)
+document and policy type from it:
+
+| Block | Policy type | Rendered document | Account/Region limit |
+| --- | --- | --- | --- |
+| `data_protection` | `DATA_PROTECTION_POLICY` | `Name`, `Description`, `Version` `2021-06-01`, an audit statement with `FindingsDestination` and a matching mask (`Deidentify`) statement, and `Configuration.CustomDataIdentifier` for custom identifiers. Managed identifier names such as `EmailAddress` become `arn:<partition>:dataprotection::aws:data-identifier/EmailAddress`. | One; selection criteria are not supported |
+| `subscription_filter` | `SUBSCRIPTION_FILTER_POLICY` | `DestinationArn`, `FilterPattern`, and `RoleArn` and `Distribution` when set. `excluded_log_groups` becomes the selector `LogGroupName NOT IN ["a", "b"]`. | One |
+| `field_index` | `FIELD_INDEX_POLICY` | `Fields` for `fields`, and `FieldsV2` entries of type `FACET` for `facets` (1-20 names in total). | 20 by prefix plus 20 by data source |
+| `metric_extraction` | `METRIC_EXTRACTION_POLICY` | `{"EmbeddedMetricFormat":{"Status":"Disabled"}}` (`emf_status`). | One for all log groups, or up to 5 with selection criteria |
+| `policy_document` with `policy_type` | any supported type | The raw JSON as given. Use it for `TRANSFORMER_POLICY`, whose processor list has no fixed shape, or for document keys the typed blocks do not cover. | Transformers: one for all log groups, or up to 20 by prefix |
+
+Except for `excluded_log_groups`, `selection_criteria` is passed through as
+written, and its syntax depends on the type: `LogGroupNamePrefix="/aws/lambda"`
+for field index and transformer policies (a field index policy can instead
+select a data source with `DataSourceName` and `DataSourceType` together), `LogGroupName NOT IN [...]` for
+subscription filters, and `LogGroupName` or `LogGroupNamePrefix` with `IN` or
+`NOT IN [...]` for metric extraction. Changing the selection criteria, the name
+or the type replaces the policy; a document change updates it in place.
+Configurations from earlier releases (`policy_type` plus `policy_document`)
+keep working unchanged. Account-level retention policies (`RETENTION_POLICY`)
+are not yet supported by the AWS provider, so the module rejects that type.
+
 **Prerequisites and limits**
 
 - Terraform or OpenTofu `>= 1.7` (for conditional `import` blocks), AWS provider `>= 6.69.0, < 7.0.0`, AWSCC provider `>= 1.108.0, < 2.0.0` (the first AWSCC release with the `aws/spans` key setting). Deployments whose lock file pins an older AWSCC must run `terragrunt init -upgrade`. Both providers must target the same account and Region: the scaffolded `terragrunt.hcl` generates the `awscc` provider from the same Region and STS role inputs the root uses (see **Usage**); do not let AWSCC fall back to different ambient credentials.
@@ -230,7 +256,7 @@ Data Firehose and keeps events for a fixed, short period.
 - With `encryption.enabled`, the deploying principal also needs permission to create and manage the KMS key, alias, and IAM policy; `kms:DescribeKey` on every key it associates with a log group or `aws/spans`; and `kms:CreateGrant` plus `kms:DescribeKey` on the key used for X-Ray. X-Ray stops storing traces if the principal that configured its encryption loses access to the key, so keep the deploying role's key permissions in place.
 - IAM cannot delete a policy that is still attached. Detach `encryption_policy_arn` from every role, and remove it from consumer stacks, before turning encryption off, destroying the module, or changing `iam_policy.name` or `iam_policy.path` (either change replaces the policy). Otherwise the apply stops partway.
 - **Turning encryption off, or destroying the module, schedules the key for deletion** after `deletion_window_in_days` (default 30). A key pending deletion cannot be used: X-Ray stops storing traces while its setting still names the key, and log data already encrypted with the key, including `aws/spans` and log groups kept by `skip_destroy`, becomes unreadable. Data in never-expire log groups never ages out, so it becomes permanently unreadable once the key is deleted. To stop encrypting new data but keep existing data readable, leave `encryption.enabled: true` and set local `type: NONE` overrides. Before turning encryption off, set `xray.encryption.type: NONE`, disassociate the key from `aws/spans` and any retained log groups, and wait for data encrypted with the key to expire. Cancel an unintended deletion with `aws kms cancel-key-deletion`.
-- Logs account-policy JSON and selection criteria are type-specific; `scope` currently accepts only `ALL`. The [current Logs API](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutAccountPolicy.html) lists `METRIC_EXTRACTION_POLICY` in addition to the four types in the [AWS provider v6.71 documentation](https://github.com/hashicorp/terraform-provider-aws/blob/v6.71.0/website/docs/r/cloudwatch_log_account_policy.html.markdown), so verify provider support before using that newer type. A subscription-filter policy can export account-wide logs; a data-protection policy can incur per-GB scanning charges. A metric-extraction policy can suppress Application Signals metrics if it includes `/aws/application-signals/data`.
+- Logs account policies: `scope` accepts only `ALL`. Every supported AWS provider release accepts `METRIC_EXTRACTION_POLICY`, although the [provider documentation](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_log_account_policy) lists only four types. The caller needs `logs:PutAccountPolicy` plus the type-specific action (`logs:PutDataProtectionPolicy`, `logs:PutSubscriptionFilter` with `iam:PassRole` for the delivery role, `logs:PutIndexPolicy`, `logs:PutTransformer` or `logs:PutMetricExtractionPolicy`). Data protection and subscription-filter policies are one per account and Region and apply to every log group, so check for an existing policy first (`aws logs describe-account-policies --policy-type <type>`). Declaring one under its existing name overwrites it on apply, and the plan shows only a create, not the difference. To review the difference, declare it in `inputs.yaml` with the same name, import it (`terragrunt import 'aws_cloudwatch_log_account_policy.this["<name>"]' <name>:<type>`), then plan and apply. A subscription-filter policy can export account-wide logs; exclude the destination's own log group to avoid recursion. A data-protection policy can incur per-GB scanning charges. A metric-extraction policy stops EMF metrics for Container Insights and Application Signals unless it excludes their log groups (`/aws/containerinsights`, `/aws/ecs/containerinsights`, `/aws/application-signals/data`).
 - Transaction Search includes indexing of 1% of ingested spans, but span ingestion is still billed; indexing above 1% can add cost. See [AWS Transaction Search setup](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Enable-TransactionSearch.html) and [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/). Enabling enrichment or other logging can also incur charges. A customer managed key adds a monthly key charge plus a charge for each request that CloudWatch Logs and X-Ray make to encrypt or decrypt data; see [AWS KMS pricing](https://aws.amazon.com/kms/pricing/).
 
 Workload instrumentation, dashboards, alarms, OAM links, and organization-wide
@@ -349,12 +375,39 @@ will own; the nested lines are illustrative comments, not a second key.
 #       all_regions: true # (Optional) Exclusive with regions; default null (current Region only).
 #       # regions: ["us-east-1"] # (Optional) Exclusive with all_regions; default null (current Region only).
 #     enrichment: true # (Optional) Default false.
-#   log_account_policies: # (Optional) Map keyed by account policy name; default {}.
-#     example: # (Optional) Example policy.
-#       policy_document: '{"Fields":["requestId"]}' # (Required) Type-specific JSON.
-#       policy_type: "FIELD_INDEX_POLICY" # (Required) AWS API types: DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY, METRIC_EXTRACTION_POLICY; verify provider support.
+#   log_account_policies: # (Optional) Map keyed by account policy name (not starting with aws/); default {}. Each entry sets exactly one of data_protection, subscription_filter, field_index, metric_extraction or policy_document.
+#     pii-masking: # (Optional) Example data protection policy (one per account and Region).
+#       data_protection: # (Optional) Audit and mask sensitive data in every log group; policy type DATA_PROTECTION_POLICY; no selection_criteria; default null.
+#         name: "pii-masking" # (Optional) Document Name, the audit findings metric dimension; default the map key.
+#         description: "Mask PII" # (Optional) Default null.
+#         data_identifiers: ["EmailAddress", "EmployeeId"] # (Required) Nonempty; managed identifier names (expanded to their ARN), managed identifier ARNs, or custom_data_identifiers names.
+#         custom_data_identifiers: # (Optional) Custom identifier name (1-128 of A-Z a-z 0-9 _ -) to regex (1-200 characters), at most 10; default {}.
+#           EmployeeId: 'EmployeeId-\d{9}'
+#         findings_destination: # (Optional) Existing destinations for audit findings; default {} (findings not delivered).
+#           log_group: "/audit/data-protection" # (Optional) Log group name; default null.
+#           delivery_stream: "audit-stream" # (Optional) Firehose delivery stream name; default null.
+#           s3_bucket: "audit-bucket" # (Optional) S3 bucket name; default null.
+#     central-export: # (Optional) Example subscription filter policy (one per account and Region).
+#       subscription_filter: # (Optional) Stream every log group to one destination; policy type SUBSCRIPTION_FILTER_POLICY; default null.
+#         destination_arn: "arn:aws:kinesis:region:account:stream/central-logs" # (Required) Kinesis Data Streams, Firehose or Lambda ARN in this account, or a cross-account logical destination ARN.
+#         role_arn: "arn:aws:iam::account:role/CWLtoKinesisRole" # (Optional) Delivery role; required for Kinesis and Firehose, omit for Lambda and logical destinations; default null.
+#         filter_pattern: "" # (Optional) Default "" (every event).
+#         distribution: "Random" # (Optional) Random or ByLogStream, Kinesis Data Streams only; default null (ByLogStream).
+#         excluded_log_groups: ["/aws/lambda/log-shipper"] # (Optional) Rendered as LogGroupName NOT IN [...]; exclude the destination's own log group to prevent recursion; exclusive with selection_criteria; changing it replaces the policy, which briefly stops the export; default [].
+#     lambda-index: # (Optional) Example field index policy (up to 20 by prefix plus 20 by data source).
+#       field_index: # (Optional) Logs Insights field indexes; policy type FIELD_INDEX_POLICY; default null.
+#         fields: ["requestId", "transactionId"] # (Optional) Field indexes; default [].
+#         facets: ["statusCode"] # (Optional) Fields indexed as facets; default []. fields plus facets: 1-20 unique names, at most 100 characters each.
+#       selection_criteria: 'LogGroupNamePrefix="/aws/lambda"' # (Optional) Raw selector; default null (every log group).
+#     no-emf-metrics: # (Optional) Example metric extraction policy (one for all log groups, or up to 5 with selection criteria).
+#       metric_extraction: # (Optional) Embedded Metric Format extraction; use {} for all defaults (an empty key is null); policy type METRIC_EXTRACTION_POLICY; default null. Also stops Container Insights and Application Signals EMF metrics unless their log groups are excluded.
+#         emf_status: "Disabled" # (Optional) Disabled (the only documented value) or Enabled; default Disabled.
+#       selection_criteria: 'LogGroupNamePrefix NOT IN ["/aws/containerinsights", "/aws/ecs/containerinsights", "/aws/application-signals/data"]' # (Optional) Raw selector; default null.
+#     json-parse: # (Optional) Example raw policy; transformers have no typed block.
+#       policy_type: "TRANSFORMER_POLICY" # (Optional) DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY or METRIC_EXTRACTION_POLICY; required with policy_document, otherwise derived from the typed block (must match it if set); default null.
+#       policy_document: '[{"parseJSON":{}}]' # (Optional) Raw type-specific JSON; exclusive with the typed blocks; default null.
+#       selection_criteria: 'LogGroupNamePrefix="/app/"' # (Optional) Raw type-specific selector, up to 25 KB; not allowed for DATA_PROTECTION_POLICY; changing it replaces the policy; default null (every log group).
 #       scope: "ALL" # (Optional) Only valid value is ALL; default ALL.
-#       # selection_criteria: null # (Optional) Type-specific selector; default null; omit for this example.
 #   log_groups: # (Optional) Map keyed by log group name (1-512 of a-z A-Z 0-9 . - _ / #, not starting with aws/); default {}.
 #     /app/checkout: # (Optional) Example log group.
 #       retention_in_days: 30 # (Optional) 0 (never expire), 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288 or 3653; default null (never expire).
@@ -553,6 +606,44 @@ cloudwatch:
     enrichment: true
 ```
 
+### CloudWatch Logs account policies
+
+Mask email addresses and an internal employee ID in every log group and send
+audit findings to a log group; export all logs except the shipper's own log
+group to a Lambda function; index Lambda request IDs; stop EMF metric
+extraction outside Container Insights and Application Signals; and parse JSON
+with a raw transformer policy. The findings log group must already exist, and
+so must the Lambda function, with a resource policy that lets CloudWatch Logs
+invoke it.
+
+```yaml
+cloudwatch:
+  log_account_policies:
+    pii-masking:
+      data_protection:
+        data_identifiers: [EmailAddress, EmployeeId]
+        custom_data_identifiers:
+          EmployeeId: 'EmployeeId-\d{9}'
+        findings_destination:
+          log_group: /audit/data-protection
+    central-export:
+      subscription_filter:
+        destination_arn: arn:aws:lambda:us-east-1:111111111111:function:log-shipper
+        excluded_log_groups: [/aws/lambda/log-shipper]
+    lambda-index:
+      field_index:
+        fields: [requestId]
+        facets: [statusCode]
+      selection_criteria: 'LogGroupNamePrefix="/aws/lambda"'
+    no-emf-metrics:
+      metric_extraction: {}
+      selection_criteria: 'LogGroupNamePrefix NOT IN ["/aws/containerinsights", "/aws/ecs/containerinsights", "/aws/application-signals/data"]'
+    json-parse:
+      policy_type: TRANSFORMER_POLICY
+      policy_document: '[{"parseJSON":{}}]'
+      selection_criteria: 'LogGroupNamePrefix="/app/"'
+```
+
 
 
 ## Makefile Targets
@@ -579,8 +670,8 @@ Available targets:
 
 | Name | Version |
 | ---- | ------- |
-| <a name="provider_aws"></a> [aws](#provider\_aws) | ~> 6.35 |
-| <a name="provider_awscc"></a> [awscc](#provider\_awscc) | ~> 1.108 |
+| <a name="provider_aws"></a> [aws](#provider\_aws) | 6.71.0 |
+| <a name="provider_awscc"></a> [awscc](#provider\_awscc) | 1.108.0 |
 
 ## Modules
 
@@ -614,7 +705,7 @@ Available targets:
 
 | Name | Description | Type | Default | Required |
 | ---- | ----------- | ---- | ------- | :------: |
-| <a name="input_cloudwatch"></a> [cloudwatch](#input\_cloudwatch) | (Optional) Account/Region CloudWatch, Application Signals, X-Ray, Observability Admin, log group, and KMS encryption settings. Everything is disabled unless explicitly configured. Default: {}. | <pre>object({<br/>    application_signals = optional(object({<br/>      enabled             = optional(bool, false)<br/>      import_existing     = optional(bool, false)<br/>      ingest_otel_spans   = optional(bool)<br/>      trace_indexing_rate = optional(number)<br/>      grouping_attributes = optional(list(object({<br/>        grouping_name          = string<br/>        grouping_source_keys   = list(string)<br/>        default_grouping_value = optional(string)<br/>      })), [])<br/>    }), {})<br/>    transaction_search = optional(object({<br/>      enabled             = optional(bool)<br/>      indexing_percentage = optional(number)<br/>      policy_name         = optional(string, "CloudWatchTransactionSearch")<br/>      import_existing     = optional(bool, false)<br/>      spans_encryption = optional(object({<br/>        type   = string<br/>        key_id = optional(string)<br/>      }))<br/>    }))<br/>    xray = optional(object({<br/>      encryption = optional(object({<br/>        type   = string<br/>        key_id = optional(string)<br/>      }))<br/>      groups = optional(map(object({<br/>        filter_expression     = string<br/>        insights_enabled      = optional(bool, false)<br/>        notifications_enabled = optional(bool, false)<br/>      })), {})<br/>      sampling_rules = optional(map(object({<br/>        fixed_rate     = number<br/>        priority       = number<br/>        reservoir_size = number<br/>        host           = optional(string, "*")<br/>        http_method    = optional(string, "*")<br/>        resource_arn   = optional(string, "*")<br/>        service_name   = optional(string, "*")<br/>        service_type   = optional(string, "*")<br/>        url_path       = optional(string, "*")<br/>        attributes     = optional(map(string), {})<br/>      })), {})<br/>    }), {})<br/>    telemetry = optional(object({<br/>      evaluation = optional(object({<br/>        all_regions = optional(bool)<br/>        regions     = optional(set(string))<br/>      }))<br/>      enrichment = optional(bool, false)<br/>    }), {})<br/>    log_account_policies = optional(map(object({<br/>      policy_document    = string<br/>      policy_type        = string<br/>      scope              = optional(string, "ALL")<br/>      selection_criteria = optional(string)<br/>    })), {})<br/>    log_groups = optional(map(object({<br/>      retention_in_days           = optional(number)<br/>      log_group_class             = optional(string, "STANDARD")<br/>      deletion_protection_enabled = optional(bool)<br/>      skip_destroy                = optional(bool, false)<br/>      encryption = optional(object({<br/>        type   = string<br/>        key_id = optional(string)<br/>      }))<br/>      tags = optional(map(string), {})<br/>    })), {})<br/>    encryption = optional(object({<br/>      enabled                 = optional(bool, false)<br/>      alias_name              = optional(string)<br/>      deletion_window_in_days = optional(number, 30)<br/>      rotation_period_in_days = optional(number, 365)<br/>      iam_policy = optional(object({<br/>        name = optional(string)<br/>        path = optional(string, "/")<br/>      }), {})<br/>    }), {})<br/>  })</pre> | `{}` | no |
+| <a name="input_cloudwatch"></a> [cloudwatch](#input\_cloudwatch) | (Optional) Account/Region CloudWatch, Application Signals, X-Ray, Observability Admin, log group, and KMS encryption settings. Everything is disabled unless explicitly configured. Default: {}. | <pre>object({<br/>    application_signals = optional(object({<br/>      enabled             = optional(bool, false)<br/>      import_existing     = optional(bool, false)<br/>      ingest_otel_spans   = optional(bool)<br/>      trace_indexing_rate = optional(number)<br/>      grouping_attributes = optional(list(object({<br/>        grouping_name          = string<br/>        grouping_source_keys   = list(string)<br/>        default_grouping_value = optional(string)<br/>      })), [])<br/>    }), {})<br/>    transaction_search = optional(object({<br/>      enabled             = optional(bool)<br/>      indexing_percentage = optional(number)<br/>      policy_name         = optional(string, "CloudWatchTransactionSearch")<br/>      import_existing     = optional(bool, false)<br/>      spans_encryption = optional(object({<br/>        type   = string<br/>        key_id = optional(string)<br/>      }))<br/>    }))<br/>    xray = optional(object({<br/>      encryption = optional(object({<br/>        type   = string<br/>        key_id = optional(string)<br/>      }))<br/>      groups = optional(map(object({<br/>        filter_expression     = string<br/>        insights_enabled      = optional(bool, false)<br/>        notifications_enabled = optional(bool, false)<br/>      })), {})<br/>      sampling_rules = optional(map(object({<br/>        fixed_rate     = number<br/>        priority       = number<br/>        reservoir_size = number<br/>        host           = optional(string, "*")<br/>        http_method    = optional(string, "*")<br/>        resource_arn   = optional(string, "*")<br/>        service_name   = optional(string, "*")<br/>        service_type   = optional(string, "*")<br/>        url_path       = optional(string, "*")<br/>        attributes     = optional(map(string), {})<br/>      })), {})<br/>    }), {})<br/>    telemetry = optional(object({<br/>      evaluation = optional(object({<br/>        all_regions = optional(bool)<br/>        regions     = optional(set(string))<br/>      }))<br/>      enrichment = optional(bool, false)<br/>    }), {})<br/>    log_account_policies = optional(map(object({<br/>      policy_type        = optional(string)<br/>      policy_document    = optional(string)<br/>      scope              = optional(string, "ALL")<br/>      selection_criteria = optional(string)<br/>      data_protection = optional(object({<br/>        name                    = optional(string)<br/>        description             = optional(string)<br/>        data_identifiers        = list(string)<br/>        custom_data_identifiers = optional(map(string), {})<br/>        findings_destination = optional(object({<br/>          log_group       = optional(string)<br/>          delivery_stream = optional(string)<br/>          s3_bucket       = optional(string)<br/>        }), {})<br/>      }))<br/>      subscription_filter = optional(object({<br/>        destination_arn     = string<br/>        role_arn            = optional(string)<br/>        filter_pattern      = optional(string, "")<br/>        distribution        = optional(string)<br/>        excluded_log_groups = optional(list(string), [])<br/>      }))<br/>      field_index = optional(object({<br/>        fields = optional(list(string), [])<br/>        facets = optional(list(string), [])<br/>      }))<br/>      metric_extraction = optional(object({<br/>        emf_status = optional(string, "Disabled")<br/>      }))<br/>    })), {})<br/>    log_groups = optional(map(object({<br/>      retention_in_days           = optional(number)<br/>      log_group_class             = optional(string, "STANDARD")<br/>      deletion_protection_enabled = optional(bool)<br/>      skip_destroy                = optional(bool, false)<br/>      encryption = optional(object({<br/>        type   = string<br/>        key_id = optional(string)<br/>      }))<br/>      tags = optional(map(string), {})<br/>    })), {})<br/>    encryption = optional(object({<br/>      enabled                 = optional(bool, false)<br/>      alias_name              = optional(string)<br/>      deletion_window_in_days = optional(number, 30)<br/>      rotation_period_in_days = optional(number, 365)<br/>      iam_policy = optional(object({<br/>        name = optional(string)<br/>        path = optional(string, "/")<br/>      }), {})<br/>    }), {})<br/>  })</pre> | `{}` | no |
 | <a name="input_extra_tags"></a> [extra\_tags](#input\_extra\_tags) | Extra tags to add to the resources | `map(string)` | `{}` | no |
 | <a name="input_is_hub"></a> [is\_hub](#input\_is\_hub) | Is this a hub or spoke configuration? | `bool` | `false` | no |
 | <a name="input_org"></a> [org](#input\_org) | Organization details | <pre>object({<br/>    organization_name = string<br/>    organization_unit = string<br/>    environment_type  = string<br/>    environment_name  = string<br/>  })</pre> | n/a | yes |

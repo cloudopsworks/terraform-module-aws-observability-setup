@@ -65,10 +65,35 @@ variable "cloudwatch" {
       enrichment = optional(bool, false)
     }), {})
     log_account_policies = optional(map(object({
-      policy_document    = string
-      policy_type        = string
+      policy_type        = optional(string)
+      policy_document    = optional(string)
       scope              = optional(string, "ALL")
       selection_criteria = optional(string)
+      data_protection = optional(object({
+        name                    = optional(string)
+        description             = optional(string)
+        data_identifiers        = list(string)
+        custom_data_identifiers = optional(map(string), {})
+        findings_destination = optional(object({
+          log_group       = optional(string)
+          delivery_stream = optional(string)
+          s3_bucket       = optional(string)
+        }), {})
+      }))
+      subscription_filter = optional(object({
+        destination_arn     = string
+        role_arn            = optional(string)
+        filter_pattern      = optional(string, "")
+        distribution        = optional(string)
+        excluded_log_groups = optional(list(string), [])
+      }))
+      field_index = optional(object({
+        fields = optional(list(string), [])
+        facets = optional(list(string), [])
+      }))
+      metric_extraction = optional(object({
+        emf_status = optional(string, "Disabled")
+      }))
     })), {})
     log_groups = optional(map(object({
       retention_in_days           = optional(number)
@@ -139,12 +164,39 @@ variable "cloudwatch" {
   #       all_regions: true # (Optional) Evaluate all supported Regions; exclusive with regions.
   #       regions: ["us-east-1"] # (Optional) Selected Regions (current Region is implicit); exclusive with all_regions.
   #     enrichment: true # (Optional) Enable resource-tag enrichment; default false.
-  #   log_account_policies: # (Optional) Map keyed by account policy name; default {}.
-  #     example: # (Optional) Example policy; policy semantics depend on type.
-  #       policy_document: '{"Fields":["requestId"]}' # (Required) Type-specific JSON document.
-  #       policy_type: "FIELD_INDEX_POLICY" # (Required) AWS API types: DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY, METRIC_EXTRACTION_POLICY; verify provider support.
+  #   log_account_policies: # (Optional) Map keyed by account policy name (must not start with aws/); default {}. Each entry sets exactly one of policy_document, data_protection, subscription_filter, field_index or metric_extraction.
+  #     pii-masking: # (Optional) Example data protection policy (one per account and Region; no selection_criteria).
+  #       data_protection: # (Optional) Audit and mask sensitive data in every log group; sets policy_type DATA_PROTECTION_POLICY; default null.
+  #         name: "pii-masking" # (Optional) Document Name, used as the audit findings metric dimension; default the map key.
+  #         description: "Mask PII" # (Optional) Document description; default null.
+  #         data_identifiers: ["EmailAddress", "EmployeeId"] # (Required) Nonempty list of managed identifier names (expanded to arn:<partition>:dataprotection::aws:data-identifier/<name>), managed identifier ARNs, or custom_data_identifiers names.
+  #         custom_data_identifiers: # (Optional) Map of custom identifier name (1-128 of A-Z a-z 0-9 _ -) to regex (1-200 characters), at most 10; default {}.
+  #           EmployeeId: 'EmployeeId-\d{9}'
+  #         findings_destination: # (Optional) Where audit findings are sent; destinations must already exist; default {} (findings are not delivered).
+  #           log_group: "/audit/data-protection" # (Optional) CloudWatch Logs log group name; default null.
+  #           delivery_stream: "audit-stream" # (Optional) Firehose delivery stream name; default null.
+  #           s3_bucket: "audit-bucket" # (Optional) S3 bucket name; default null.
+  #     central-export: # (Optional) Example subscription filter policy (one per account and Region).
+  #       subscription_filter: # (Optional) Stream every log group to one destination; sets policy_type SUBSCRIPTION_FILTER_POLICY; default null.
+  #         destination_arn: "arn:aws:kinesis:region:account:stream/central-logs" # (Required) Kinesis Data Streams, Firehose or Lambda ARN in this account, or a cross-account logical destination ARN.
+  #         role_arn: "arn:aws:iam::account:role/CWLtoKinesisRole" # (Optional) Role CloudWatch Logs assumes to deliver; required for Kinesis and Firehose, omit for Lambda and logical destinations; default null.
+  #         filter_pattern: "" # (Optional) Filter pattern; default "" (every event).
+  #         distribution: "Random" # (Optional) Random or ByLogStream, Kinesis Data Streams only; default null (ByLogStream).
+  #         excluded_log_groups: ["/aws/lambda/log-shipper"] # (Optional) Log groups to skip, rendered as selection_criteria LogGroupName NOT IN [...]; exclude the destination's own log group to prevent recursion; exclusive with selection_criteria; changing it replaces the policy, which briefly stops the export; default [].
+  #     lambda-index: # (Optional) Example field index policy (up to 20 by prefix plus 20 by data source).
+  #       field_index: # (Optional) Index fields for CloudWatch Logs Insights; sets policy_type FIELD_INDEX_POLICY; default null.
+  #         fields: ["requestId", "transactionId"] # (Optional) Field indexes (document Fields); default [].
+  #         facets: ["statusCode"] # (Optional) Fields indexed as facets (document FieldsV2 type FACET); default []. fields plus facets: 1-20 unique names of at most 100 characters; prefix a custom field that starts with @ with an extra @.
+  #       selection_criteria: 'LogGroupNamePrefix="/aws/lambda"' # (Optional) Raw selector, see below; default null (every log group).
+  #     no-emf-metrics: # (Optional) Example metric extraction policy (one for every log group or up to 5 with selection criteria).
+  #       metric_extraction: # (Optional) Embedded Metric Format extraction; use {} for all defaults (an empty key is null); sets policy_type METRIC_EXTRACTION_POLICY; default null. Also stops EMF metrics from Container Insights and Application Signals unless their log groups are excluded.
+  #         emf_status: "Disabled" # (Optional) Disabled (the only documented value) or Enabled; default Disabled.
+  #       selection_criteria: 'LogGroupNamePrefix NOT IN ["/aws/containerinsights", "/aws/ecs/containerinsights", "/aws/application-signals/data"]' # (Optional) Raw selector; default null.
+  #     json-parse: # (Optional) Example raw policy, needed for TRANSFORMER_POLICY.
+  #       policy_type: "TRANSFORMER_POLICY" # (Optional) DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY or METRIC_EXTRACTION_POLICY; required with policy_document, otherwise derived from the typed block (must match it if set); default null.
+  #       policy_document: '[{"parseJSON":{}}]' # (Optional) Raw type-specific JSON document; exclusive with the typed blocks; default null.
+  #       selection_criteria: 'LogGroupNamePrefix="/app/"' # (Optional) Type-specific raw selector, up to 25 KB; not allowed for DATA_PROTECTION_POLICY; changing it replaces the policy. Forms: SUBSCRIPTION_FILTER_POLICY LogGroupName NOT IN ["a", "b"]; FIELD_INDEX_POLICY and TRANSFORMER_POLICY LogGroupNamePrefix="p" (field index policies can instead select by DataSourceName and DataSourceType together, see the AWS docs); METRIC_EXTRACTION_POLICY LogGroupName or LogGroupNamePrefix with IN or NOT IN [...] (up to 50 values); default null.
   #       scope: "ALL" # (Optional) Only valid value is ALL; default ALL.
-  #       # selection_criteria: null # (Optional) Type-specific selector; default null; omit for this example.
   #   log_groups: # (Optional) Map keyed by log group name (1-512 of a-z A-Z 0-9 . - _ / #, not starting with aws/); default {}.
   #     /app/checkout: # (Optional) Example log group.
   #       retention_in_days: 30 # (Optional) 0 (never expire), 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288 or 3653; default null (never expire).
@@ -284,6 +336,119 @@ variable "cloudwatch" {
       for policy in values(var.cloudwatch.log_account_policies) : policy.scope == "ALL"
     ])
     error_message = "log_account_policies scope must be ALL."
+  }
+
+  validation {
+    condition = alltrue([
+      for name in keys(var.cloudwatch.log_account_policies) : length(name) > 0 && !startswith(name, "aws/")
+    ])
+    error_message = "log_account_policies keys are policy names and must be nonempty and must not start with aws/."
+  }
+
+  # The derived policy type below repeats local.log_account_policy_types in
+  # log-account-policies.tf; keep them in sync.
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      length(compact([
+        policy.policy_document == null ? "" : "policy_document",
+        policy.data_protection == null ? "" : "data_protection",
+        policy.subscription_filter == null ? "" : "subscription_filter",
+        policy.field_index == null ? "" : "field_index",
+        policy.metric_extraction == null ? "" : "metric_extraction",
+      ])) == 1
+    ])
+    error_message = "Each log_account_policies entry must set exactly one of policy_document, data_protection, subscription_filter, field_index or metric_extraction."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.policy_type == null ? policy.policy_document == null : (
+        contains(["DATA_PROTECTION_POLICY", "SUBSCRIPTION_FILTER_POLICY", "FIELD_INDEX_POLICY", "TRANSFORMER_POLICY", "METRIC_EXTRACTION_POLICY"], policy.policy_type) &&
+        (policy.data_protection == null || policy.policy_type == "DATA_PROTECTION_POLICY") &&
+        (policy.subscription_filter == null || policy.policy_type == "SUBSCRIPTION_FILTER_POLICY") &&
+        (policy.field_index == null || policy.policy_type == "FIELD_INDEX_POLICY") &&
+        (policy.metric_extraction == null || policy.policy_type == "METRIC_EXTRACTION_POLICY")
+      )
+    ])
+    error_message = "log_account_policies policy_type must be DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY or METRIC_EXTRACTION_POLICY; it is required with policy_document and, when set with a typed block, must match that block."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.selection_criteria == null ? true : (policy.selection_criteria == "" || (policy.data_protection == null && policy.policy_type != "DATA_PROTECTION_POLICY"))
+    ])
+    error_message = "Data protection account policies do not support selection_criteria."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.selection_criteria == null ? true : length(policy.selection_criteria) <= 25600
+    ])
+    error_message = "log_account_policies selection_criteria must be at most 25600 characters."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.data_protection == null ? true : try(
+        length(policy.data_protection.data_identifiers) > 0 &&
+        alltrue([for id in policy.data_protection.data_identifiers : length(id) > 0]) &&
+        length(distinct(policy.data_protection.data_identifiers)) == length(policy.data_protection.data_identifiers) &&
+        length(policy.data_protection.custom_data_identifiers) <= 10 &&
+        alltrue([
+          for name, regex in policy.data_protection.custom_data_identifiers :
+          can(regex("^[A-Za-z0-9_-]{1,128}$", name)) && length(regex) >= 1 && length(regex) <= 200
+        ]), false
+      )
+    ])
+    error_message = "data_protection needs a nonempty list of unique, nonempty data_identifiers, and at most 10 custom_data_identifiers whose names are 1-128 characters of A-Z, a-z, 0-9, '_' or '-' and whose regexes are 1-200 characters."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.subscription_filter == null ? true : try(
+        startswith(policy.subscription_filter.destination_arn, "arn:") &&
+        (policy.subscription_filter.role_arn == null ? true : startswith(policy.subscription_filter.role_arn, "arn:")) &&
+        (policy.subscription_filter.distribution == null ? true : contains(["Random", "ByLogStream"], policy.subscription_filter.distribution)) &&
+        alltrue([for group in policy.subscription_filter.excluded_log_groups : length(group) > 0]) &&
+        (length(policy.subscription_filter.excluded_log_groups) == 0 || (policy.selection_criteria == null ? true : policy.selection_criteria == "")), false
+      )
+    ])
+    error_message = "subscription_filter needs ARNs in destination_arn and role_arn, distribution Random or ByLogStream, nonempty excluded_log_groups names, and must not combine excluded_log_groups with selection_criteria."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.field_index == null ? true : try(
+        length(concat(policy.field_index.fields, policy.field_index.facets)) >= 1 &&
+        length(concat(policy.field_index.fields, policy.field_index.facets)) <= 20 &&
+        length(distinct(concat(policy.field_index.fields, policy.field_index.facets))) == length(concat(policy.field_index.fields, policy.field_index.facets)) &&
+        alltrue([for field in concat(policy.field_index.fields, policy.field_index.facets) : length(field) >= 1 && length(field) <= 100]), false
+      )
+    ])
+    error_message = "field_index needs 1-20 unique field names across fields and facets, each 1-100 characters."
+  }
+
+  validation {
+    condition = (
+      length([for policy in values(var.cloudwatch.log_account_policies) : policy if policy.data_protection != null || policy.policy_type == "DATA_PROTECTION_POLICY"]) <= 1 &&
+      length([for policy in values(var.cloudwatch.log_account_policies) : policy if policy.subscription_filter != null || policy.policy_type == "SUBSCRIPTION_FILTER_POLICY"]) <= 1
+    )
+    error_message = "AWS allows one data protection and one subscription filter account policy per account and Region; declare at most one of each in log_account_policies."
+  }
+
+  validation {
+    condition = alltrue([
+      for policy in values(var.cloudwatch.log_account_policies) :
+      policy.metric_extraction == null ? true : contains(["Disabled", "Enabled"], coalesce(policy.metric_extraction.emf_status, "-"))
+    ])
+    error_message = "metric_extraction.emf_status must be Disabled or Enabled."
   }
 
   validation {

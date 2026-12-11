@@ -44,12 +44,39 @@
 #       all_regions: true # (Optional) Exclusive with regions; default null (current Region only).
 #       # regions: ["us-east-1"] # (Optional) Exclusive with all_regions; default null (current Region only).
 #     enrichment: true # (Optional) Default false.
-#   log_account_policies: # (Optional) Map keyed by account policy name; default {}.
-#     example: # (Optional) Example policy.
-#       policy_document: '{"Fields":["requestId"]}' # (Required) Type-specific JSON.
-#       policy_type: "FIELD_INDEX_POLICY" # (Required) AWS API types: DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY, METRIC_EXTRACTION_POLICY; verify provider support.
+#   log_account_policies: # (Optional) Map keyed by account policy name (not starting with aws/); default {}. Each entry sets exactly one of data_protection, subscription_filter, field_index, metric_extraction or policy_document.
+#     pii-masking: # (Optional) Example data protection policy (one per account and Region).
+#       data_protection: # (Optional) Audit and mask sensitive data in every log group; policy type DATA_PROTECTION_POLICY; no selection_criteria; default null.
+#         name: "pii-masking" # (Optional) Document Name, the audit findings metric dimension; default the map key.
+#         description: "Mask PII" # (Optional) Default null.
+#         data_identifiers: ["EmailAddress", "EmployeeId"] # (Required) Nonempty; managed identifier names (expanded to their ARN), managed identifier ARNs, or custom_data_identifiers names.
+#         custom_data_identifiers: # (Optional) Custom identifier name (1-128 of A-Z a-z 0-9 _ -) to regex (1-200 characters), at most 10; default {}.
+#           EmployeeId: 'EmployeeId-\d{9}'
+#         findings_destination: # (Optional) Existing destinations for audit findings; default {} (findings not delivered).
+#           log_group: "/audit/data-protection" # (Optional) Log group name; default null.
+#           delivery_stream: "audit-stream" # (Optional) Firehose delivery stream name; default null.
+#           s3_bucket: "audit-bucket" # (Optional) S3 bucket name; default null.
+#     central-export: # (Optional) Example subscription filter policy (one per account and Region).
+#       subscription_filter: # (Optional) Stream every log group to one destination; policy type SUBSCRIPTION_FILTER_POLICY; default null.
+#         destination_arn: "arn:aws:kinesis:region:account:stream/central-logs" # (Required) Kinesis Data Streams, Firehose or Lambda ARN in this account, or a cross-account logical destination ARN.
+#         role_arn: "arn:aws:iam::account:role/CWLtoKinesisRole" # (Optional) Delivery role; required for Kinesis and Firehose, omit for Lambda and logical destinations; default null.
+#         filter_pattern: "" # (Optional) Default "" (every event).
+#         distribution: "Random" # (Optional) Random or ByLogStream, Kinesis Data Streams only; default null (ByLogStream).
+#         excluded_log_groups: ["/aws/lambda/log-shipper"] # (Optional) Rendered as LogGroupName NOT IN [...]; exclude the destination's own log group to prevent recursion; exclusive with selection_criteria; changing it replaces the policy, which briefly stops the export; default [].
+#     lambda-index: # (Optional) Example field index policy (up to 20 by prefix plus 20 by data source).
+#       field_index: # (Optional) Logs Insights field indexes; policy type FIELD_INDEX_POLICY; default null.
+#         fields: ["requestId", "transactionId"] # (Optional) Field indexes; default [].
+#         facets: ["statusCode"] # (Optional) Fields indexed as facets; default []. fields plus facets: 1-20 unique names, at most 100 characters each.
+#       selection_criteria: 'LogGroupNamePrefix="/aws/lambda"' # (Optional) Raw selector; default null (every log group).
+#     no-emf-metrics: # (Optional) Example metric extraction policy (one for all log groups, or up to 5 with selection criteria).
+#       metric_extraction: # (Optional) Embedded Metric Format extraction; use {} for all defaults (an empty key is null); policy type METRIC_EXTRACTION_POLICY; default null. Also stops Container Insights and Application Signals EMF metrics unless their log groups are excluded.
+#         emf_status: "Disabled" # (Optional) Disabled (the only documented value) or Enabled; default Disabled.
+#       selection_criteria: 'LogGroupNamePrefix NOT IN ["/aws/containerinsights", "/aws/ecs/containerinsights", "/aws/application-signals/data"]' # (Optional) Raw selector; default null.
+#     json-parse: # (Optional) Example raw policy; transformers have no typed block.
+#       policy_type: "TRANSFORMER_POLICY" # (Optional) DATA_PROTECTION_POLICY, SUBSCRIPTION_FILTER_POLICY, FIELD_INDEX_POLICY, TRANSFORMER_POLICY or METRIC_EXTRACTION_POLICY; required with policy_document, otherwise derived from the typed block (must match it if set); default null.
+#       policy_document: '[{"parseJSON":{}}]' # (Optional) Raw type-specific JSON; exclusive with the typed blocks; default null.
+#       selection_criteria: 'LogGroupNamePrefix="/app/"' # (Optional) Raw type-specific selector, up to 25 KB; not allowed for DATA_PROTECTION_POLICY; changing it replaces the policy; default null (every log group).
 #       scope: "ALL" # (Optional) Only valid value is ALL; default ALL.
-#       # selection_criteria: null # (Optional) Type-specific selector; default null; omit for this example.
 #   log_groups: # (Optional) Map keyed by log group name (1-512 of a-z A-Z 0-9 . - _ / #, not starting with aws/); default {}.
 #     /app/checkout: # (Optional) Example log group.
 #       retention_in_days: 30 # (Optional) 0 (never expire), 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288 or 3653; default null (never expire).

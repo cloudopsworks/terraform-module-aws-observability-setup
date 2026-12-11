@@ -181,16 +181,6 @@ resource "aws_observabilityadmin_telemetry_enrichment" "this" {
   count = var.cloudwatch.telemetry.enrichment ? 1 : 0
 }
 
-resource "aws_cloudwatch_log_account_policy" "this" {
-  for_each = var.cloudwatch.log_account_policies
-
-  policy_name        = each.key
-  policy_document    = each.value.policy_document
-  policy_type        = each.value.policy_type
-  scope              = each.value.scope
-  selection_criteria = each.value.selection_criteria
-}
-
 # A local encryption block wins; otherwise the module key applies (null keeps
 # CloudWatch Logs default encryption when module encryption is disabled).
 resource "aws_cloudwatch_log_group" "this" {
